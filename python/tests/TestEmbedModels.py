@@ -100,6 +100,36 @@ def TestWristbandCalibratedExample():
    return dict(ok=True)
 
 
+def TestWristbandRepulsionPaths():
+   """Regression: all three repulsion paths back-propagate, and the old flag fails clearly."""
+   print("TestWristbandRepulsionPaths")
+   torch.manual_seed(0)
+   for path in ("pairwise", "spectral", "poisson"):
+      kw = dict(calibration_shape=(64, 8), calibration_reps=16)
+      if path != "pairwise":
+         kw.update(reduction="global", lambda_ang=0.)
+      if path == "poisson":
+         kw.update(n_features=64)
+      loss_fn = C_WristbandGaussianLoss(repulsion=path, **kw)
+      z = torch.randn(64, 8, requires_grad=True)
+      loss_fn(z).total.backward()
+      assert z.grad is not None and torch.isfinite(z.grad).all(), f"{path}: no finite gradient"
+
+   # A draw held fixed is a finite-rank kernel with a blind set of its own, so it must be redrawn.
+   pois = C_WristbandGaussianLoss(repulsion="poisson", reduction="global", lambda_ang=0.,
+                                  n_features=64, calibration_shape=None)
+   z = torch.randn(64, 8)
+   assert float(pois._Compute(z)[0]) != float(pois._Compute(z)[0]), "the draw was reused"
+
+   try:
+      C_WristbandGaussianLoss(spectral=True, reduction="global")
+      raise AssertionError("the removed 'spectral' keyword must raise")
+   except TypeError as err:
+      assert "repulsion" in str(err), "the error must name the replacement"
+   print("   three paths back-propagate; the draw is fresh; the old keyword fails clearly  OK")
+   return dict(ok=True)
+
+
 def RunAll():
    results = {}
    results["head_combine"] = TestHeadCombine()
@@ -111,6 +141,8 @@ def RunAll():
    results["w2"] = TestW2Sanity()
    print()
    results["wristband"] = TestWristbandCalibratedExample()
+   print()
+   results["repulsion_paths"] = TestWristbandRepulsionPaths()
    print("\nALL TESTS PASSED")
    return results
 
