@@ -212,7 +212,7 @@ A soft repulsive kernel spreads points out in `(u, t)`—think Wang & Isola unif
 Two computation paths are available:
 
 - **Pairwise (default):** O(N²) reflected kernel, built from standard GPU ops (`einsum`, `exp`, `log`, `softmax`‑style patterns). Uses a 3‑image reflection trick on the bounded radial coordinate (details below).
-- **Spectral Neumann (`spectral=True`):** O(N·d·K) approximation that avoids the N² pairwise matrix entirely. It expands the reflected kernel in a spectral basis (Neumann eigenfunctions on [0,1] × spherical harmonics on S^{d−1}) and computes the loss from a handful of cheap summary statistics. See the “Spectral Neumann approximation” section below.
+- **Spectral Neumann (`repulsion="spectral"`):** O(N·d·K) approximation that avoids the N² pairwise matrix entirely. It expands the reflected kernel in a spectral basis (Neumann eigenfunctions on [0,1] × spherical harmonics on S^{d−1}) and computes the loss from a handful of cheap summary statistics. See the “Spectral Neumann approximation” section below.
 
 **(B) Radial uniformity (cheap, strong global signal)**
 Because `t` should be uniform, we can enforce it directly with a 1D Wasserstein²‑on‑quantiles term:
@@ -273,7 +273,7 @@ That’s what the reflection is really doing: **boundary bias correction**, not 
 
 ## Spectral Neumann approximation (new: O(N·d·K) path)
 
-The pairwise 3-image kernel is exact but O(N²) in batch size, which becomes a bottleneck for very large batches. The spectral path (`spectral=True`) avoids materialising the N×N kernel matrix altogether.
+The pairwise 3-image kernel is exact but O(N²) in batch size, which becomes a bottleneck for very large batches. The spectral path (`repulsion="spectral"`) avoids materialising the N×N kernel matrix altogether.
 
 ### Core idea
 
@@ -302,13 +302,13 @@ The spectral path is a drop-in replacement for the pairwise kernel under a few c
 - `lambda_ang=0` (no separate angular-uniformity penalty; the spectral kernel already enforces it)
 - Embedding dimension `d ≥ 3`
 
-Under these settings, `spectral=True` gives the same loss surface (up to truncating the spherical-harmonic series at degree l <= 1 and the radial series at `k_modes` modes) at significantly lower cost when N is large.
+Under these settings, `repulsion="spectral"` gives the same loss surface (up to truncating the spherical-harmonic series at degree l <= 1 and the radial series at `k_modes` modes) at significantly lower cost when N is large.
 
 ### Usage
 
 ```python
 loss_fn = C_WristbandGaussianLoss(
-    spectral=True,
+    repulsion="spectral",
     reduction="global",
     k_modes=6,               # number of radial Neumann modes (default 6)
     calibration_shape=(4096, 32),
@@ -316,6 +316,93 @@ loss_fn = C_WristbandGaussianLoss(
 ```
 
 The angular eigenvalues and radial coefficients are computed once at construction time (using log-domain Bessel functions to avoid overflow/underflow at high d) and cached. Only the cheap batch statistics are recomputed on every forward call.
+
+### What the cut costs
+
+Keeping only degrees `ell <= 1` means the loss reads a configuration of directions through one number: the length of its mean direction. Two configurations sharing that number get the same value **and the same gradient**, whatever else differs.
+
+Take four arrangements of 1024 directions, all with a mean direction of exactly zero: spread over a great circle, gathered into a two-lobed belt, gathered into four clusters, and collapsed onto one antipodal pair. The exact loss separates them across a range of 0.087. The spectral path gives all four the same value, to every digit (`TestPoissonWristband.py`). One of the four is a collapsed latent space. More training does not help: this is a bias, not noise.
+
+---
+
+## Poisson mode sampling (new: `repulsion="poisson"`)
+
+Keeps the O(N) cost of the spectral path without the truncation.
+
+### Core idea
+
+Expand the angular kernel as an ordinary power series, with `c = 2*beta*alpha^2`:
+
+```
+exp(c*(t - 1))  =  sum_m  p_m * t^m,        p_m = exp(-c) * c^m / m!
+```
+
+The `p_m` are non-negative and sum to 1, so they are the Poisson distribution with mean `c`. The kernel is therefore an **average**, and the law is not a design choice — the kernel fixes it. An average too expensive to evaluate can be sampled instead of truncated.
+
+Draw `m` from `Poisson(c)`, draw `m` vectors `w` of random signs, and set `psi(u) = (w_1.u) * ... * (w_m.u)`. For one sign vector `E[(w.u)(w.u')] = u.u'`, because terms with differing indices average to zero while terms with equal indices survive with `w_i^2 = 1`. The `m` factors are independent, so:
+
+```
+E[psi(u) psi(u')]  =  (u.u')^m,   and averaging over m gives exactly k_ang(u, u')
+```
+
+No degree is dropped because no degree is ever enumerated. Average `D` features (`n_features`, default 384) and multiply by the same radial cosines. The kernel is still a product of features, so the double sum still collapses into squared batch statistics and no N×N matrix is formed.
+
+### What it costs and what it buys
+
+All numbers from `TestPoissonWristband.py` and `TestPoissonTraining.py`, on CPU at `d=128`, `beta=8`.
+
+Wall-clock milliseconds for one forward call:
+
+| N | pairwise | spectral | poisson (D=384) |
+|---:|---:|---:|---:|
+| 256 | 0.58 | 0.13 | 0.76 |
+| 1024 | 6.20 | 0.30 | 1.41 |
+| 4096 | 107.62 | 0.92 | 4.49 |
+| 16384 | 1871.87 | 2.72 | 15.13 |
+
+The Poisson path passes the pairwise path at `N=1024` and is about 120 times faster at `N=16384`, widening at every larger batch. It costs about 5 times the spectral path.
+
+On accuracy it is centred where the spectral path is not: on a clustered batch the exact energy is 0.218457, the Poisson mean over 400 draws 0.218178 (three standard errors is 0.003135), while the spectral path reports 0.193807 — 11% low, permanently. Its own error is variance, falling from a relative spread of 0.219 at `D=32` to 0.023 at `D=4096`.
+
+Training the `DeterministicGAE.py` model over 5 seeds, paired so that each path starts from the same weights and sees the same batches, and scoring every run with one instrument none of them trains against:
+
+| paired difference | exact repulsion | W2 to N(0,I) |
+|---|---|---|
+| poisson − spectral | −0.00899 ± 0.00228 (5 of 5 seeds) | −0.1070 ± 0.0287 (5 of 5 seeds) |
+| poisson − pairwise | −0.00306 ± 0.00138 | −0.0131 ± 0.0160 |
+
+Negative favours the Poisson path. The latents finish at `W2 = 0.081` instead of the spectral path's `0.188`, and level with the exact pairwise loss. That is the point of the path: pairwise accuracy at O(N) cost.
+
+### When to use it
+
+Same constraints as the spectral path — `angular="chordal"`, `reduction="global"`, `lambda_ang=0`, `d >= 3` — plus one of its own. The variance of a feature grows like `exp(2c)`. At the neural default `c = 4/3` that factor is 14.4 and the path is comfortable; above roughly `c = 2.3` the draws are too noisy to average cheaply, and a point-cloud setting at `c = 81.9` gives `exp(2c)` near `1e71`, which is not merely large but impossible. Those must stay on the pairwise path, as must every spectral variant.
+
+| | pairwise | spectral | poisson |
+|---|---|---|---|
+| cost in N | `N^2` | `N` | `N` |
+| harmonic degrees seen | all | 0 and 1 only | all, on average |
+| error | none | **bias**, which steps do not remove | variance, removed by steps and by larger `D` |
+| stops working when | N is large | always, above degree 1 | `c` above about 2.3 |
+
+### Usage
+
+```python
+loss_fn = C_WristbandGaussianLoss(
+    repulsion="poisson",
+    reduction="global",
+    n_features=384,          # D, the number of draws averaged
+    k_modes=6,               # the radial cosines, unchanged
+    calibration_shape=(4096, 32),
+)
+```
+
+`feature_seed` fixes the draw and exists only so a test can repeat. Never set it for training: a fixed draw is a kernel of rank `n_features` with a blind set of its own, which hands back the bias the path removes. Redrawing each step turns that bias into variance, and variance averages out.
+
+`flip_pool` shares `S` sign vectors between features. It is still unbiased and makes the projections cheaper, but it puts a floor under the accuracy — the spread then follows `S`, not `D`, stopping at 0.077 for `S=64` however large `D` grows, against 0.007 for `S=0` at `D=8192`. It saved about 3% of wall-clock time here, which does not pay for that. Off by default.
+
+### A note on the self-pairs
+
+The pairwise path removes the `N` terms comparing a point with itself; both feature paths keep them. The two therefore differ by an offset of order `1/N` — 4.3% of the gap between a target batch and a collapsed one at `N=64`, 1% near `N=273`. Set `remove_self_pairs=True` on a feature path to drop the same terms and make the numbers comparable. The default `False` keeps the values the spectral path has always given.
 
 ---
 
