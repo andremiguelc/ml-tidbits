@@ -634,8 +634,22 @@ class C_WristbandGaussianLoss:
 
    The loss maps each sample to a *wristband* representation ``(u, t)`` where
    ``u`` is the unit direction and ``t = gammainc(d/2, ||x||^2/2)`` is the
-   CDF-transformed radius (uniform under the null). Repulsion can be computed either 
-   with the explicit pairwise 3-image reflected kernel, or approximately with a spectral Neumann expansion.
+   CDF-transformed radius (uniform under the null). Three paths compute the
+   repulsion term. They give the same quantity at different cost and with
+   different error:
+
+   ``"pairwise"``
+      The explicit 3-image reflected kernel. Exact, and O(N^2 d).
+   ``"spectral"``
+      The Neumann expansion, cut at spherical-harmonic degree ``ell <= 1``.
+      O(N d K). The cut discards angular mass, which gives a **bias**: some
+      different arrangements of the points get the same value and the same
+      gradient, and more training steps do not remove the difference.
+   ``"poisson"``
+      Poisson mode sampling. The same radial cosines, but the angular factor
+      comes from unbiased random features instead of a cut series. O(N d D c).
+      Every harmonic degree contributes, so the error is **variance** and not
+      bias. More draws, or more steps, make it smaller.
 
    If ``calibration_shape`` is provided, each per-item component is calibrated
    by Monte-Carlo sampling from the null distribution. The returned scalars are
@@ -652,12 +666,34 @@ class C_WristbandGaussianLoss:
        Metric on the unit sphere for the angular component.
    reduction : ``"per_point"`` | ``"global"``
        Whether repulsion is averaged per-row (per-point) or globally.
-   spectral : bool
-       If ``True``, use the O(N d K) spectral Neumann approximation for the
-       repulsion term. This currently supports only ``angular="chordal"``,
-       ``reduction="global"``, ``lambda_ang=0`` and ``d >= 3``.
+   repulsion : ``"pairwise"`` | ``"spectral"`` | ``"poisson"``
+       Which path computes the repulsion term. The two feature paths
+       (``"spectral"`` and ``"poisson"``) currently support only
+       ``angular="chordal"``, ``reduction="global"``, ``lambda_ang=0`` and
+       ``d >= 3``.
    k_modes : int
-       Number of radial Neumann modes used when ``spectral=True``.
+       Number of radial Neumann modes. Used by both feature paths.
+   n_features : int
+       Number of Poisson draws to average, written ``D`` below. Used by
+       ``repulsion="poisson"``. The spread of the estimate falls as
+       ``1/sqrt(D)``.
+   flip_pool : int
+       Size of a shared pool of sign vectors, written ``S``. ``0`` draws new
+       vectors for every feature, which is the accurate setting. A pool above
+       ``0`` is cheaper but puts a floor under the spread: the accuracy then
+       follows ``S`` and not ``D``. Measured at ``d=128``, ``c=4/3``, the
+       standard deviation of one call stops falling near ``0.077`` for
+       ``S=64``, against ``0.007`` for ``S=0`` at ``D=8192``.
+   feature_seed : int | None
+       Seed for the Poisson draws. Use it only to repeat a test. In training,
+       leave it at ``None``: the draw must change on every step, because a
+       fixed draw is a finite-rank kernel and has a blind set of its own.
+   remove_self_pairs : bool
+       Applies to both feature paths. The pairwise path removes the ``N`` terms
+       that compare a point with itself. The feature paths keep them, which
+       makes the two disagree by an offset of order ``1/N``. Set this to
+       ``True`` to remove the same terms and make the paths comparable. The
+       default ``False`` keeps the historical values.
    lambda_rad, lambda_ang, lambda_mom : float
        Weights for the radial-uniformity, angular-uniformity, and moment
        penalty components.
@@ -679,7 +715,11 @@ class C_WristbandGaussianLoss:
    >>> lc = loss_fn(z)
    >>> lc.total.backward()
    >>> loss_fn_spec = C_WristbandGaussianLoss(
-   ...    spectral=True, reduction="global", calibration_shape=(256, 8)
+   ...    repulsion="spectral", reduction="global", calibration_shape=(256, 8)
+   ... )
+   >>> loss_fn_pois = C_WristbandGaussianLoss(
+   ...    repulsion="poisson", reduction="global", n_features=384,
+   ...    calibration_shape=(256, 8)
    ... )
    """
 
@@ -688,8 +728,12 @@ class C_WristbandGaussianLoss:
       alpha: float | None = None,
       angular: str = "chordal",     # "chordal" or "geodesic"
       reduction: str = "per_point", # "per_point" or "global"
-      spectral: bool = False,
+      repulsion: str = "pairwise",  # "pairwise", "spectral" or "poisson"
       k_modes: int = 6,
+      n_features: int = 384,
+      flip_pool: int = 0,
+      feature_seed: int | None = None,
+      remove_self_pairs: bool = False,
       lambda_rad: float = 0.1,
       lambda_ang: float = 0.,
       moment: str = "w2",           # "mu_only" | "kl_diag" | "kl_full" | "jeff_diag" | "jeff_full" | "w2"
@@ -698,7 +742,13 @@ class C_WristbandGaussianLoss:
       calibration_reps: int = 1024,
       calibration_device: str | torch.device = "cpu",
       calibration_dtype: torch.dtype = torch.float32,
+      **unknown,
    ):
+      if "spectral" in unknown:
+         raise TypeError("'spectral' was replaced. Use repulsion='spectral' for the harmonic "
+                         "path, or repulsion='poisson' for the sampled one.")
+      if unknown:
+         raise TypeError(f"Unexpected keyword arguments: {sorted(unknown)}")
       if beta <= 0:
          raise ValueError("beta must be > 0")
       if angular not in ("chordal", "geodesic"):
@@ -709,18 +759,30 @@ class C_WristbandGaussianLoss:
          raise ValueError("moment must be 'mu_only', 'kl_diag', 'kl_full', 'jeff_diag', 'jeff_full' or 'w2'")
       if int(k_modes) < 1:
          raise ValueError("k_modes must be >= 1")
-      if spectral and angular != "chordal":
-         raise ValueError("spectral=True currently supports only angular='chordal'")
-      if spectral and reduction != "global":
-         raise ValueError("spectral=True currently supports only reduction='global'")
-      if spectral and lambda_ang != 0.:
-         raise ValueError("spectral=True currently supports only lambda_ang=0")
+      if repulsion not in ("pairwise", "spectral", "poisson"):
+         raise ValueError("repulsion must be 'pairwise', 'spectral' or 'poisson'")
+
+      feature_path = repulsion in ("spectral", "poisson")
+      if feature_path and angular != "chordal":
+         raise ValueError(f"repulsion='{repulsion}' currently supports only angular='chordal'")
+      if feature_path and reduction != "global":
+         raise ValueError(f"repulsion='{repulsion}' currently supports only reduction='global'")
+      if feature_path and lambda_ang != 0.:
+         raise ValueError(f"repulsion='{repulsion}' currently supports only lambda_ang=0")
+      if repulsion == "poisson" and int(n_features) < 1:
+         raise ValueError("n_features must be >= 1")
+      if int(flip_pool) < 0:
+         raise ValueError("flip_pool must be >= 0")
 
       self.beta = float(beta)
       self.angular = angular
       self.reduction = reduction
-      self.spectral = bool(spectral)
+      self.repulsion = repulsion
       self.k_modes = int(k_modes)
+      self.n_features = int(n_features)
+      self.flip_pool = int(flip_pool)
+      self.feature_seed = None if feature_seed is None else int(feature_seed)
+      self.remove_self_pairs = bool(remove_self_pairs)
 
       if alpha is None:
          if angular == "chordal":
@@ -739,6 +801,7 @@ class C_WristbandGaussianLoss:
       self._spectral_cache = {}
       self._spectral_cache_signature = None
       self._q_cache = {}
+      self._gen_cache = {}
       self._calibration_shape = tuple(int(v) for v in calibration_shape[-2:]) if calibration_shape is not None else None
 
       # Calibration statistics (identity transform when not calibrated)
@@ -753,7 +816,7 @@ class C_WristbandGaussianLoss:
 
    def _GetSpectralCoefficients(self, d: int, device: torch.device, dtype: torch.dtype):
       if d < 3:
-         raise ValueError("spectral=True requires d >= 3")
+         raise ValueError("the spectral and poisson paths require d >= 3")
       signature = (self.beta, self.alpha, self.k_modes)
       if self._spectral_cache_signature != signature:
          self._spectral_cache.clear()
@@ -914,6 +977,29 @@ class C_WristbandGaussianLoss:
       mean_k = total / (3. * n_f * n_f - n_f)
       return torch.log(mean_k + self.eps) / self.beta
 
+   def _RemoveSelfPairs(self, e_total: torch.Tensor, self_ang: torch.Tensor, self_rad: torch.Tensor,
+                        n_f: float) -> torch.Tensor:
+      """Drop the N terms that compare a point with itself.
+
+      Both feature paths build ``e_total`` as an average over all N^2 ordered
+      pairs, which includes the N pairs (i, i). The pairwise path removes those
+      terms, so the two disagree by an offset of order 1/N. This restores the
+      agreement:
+
+         e_without_self = (N * e_total - mean_i K(i,i)) / (N - 1)
+
+      ``self_ang`` and ``self_rad`` are the two factors of K(i, i). Pass the value
+      the current draw gives, not the value it gives on average: for the Poisson
+      path the angular self term equals 1 only as an average, so subtracting the
+      constant 1 would leave a remainder.
+
+      The result can fall below zero when the batch is small and the draw is noisy,
+      because the term taken away is not bounded by the term it is taken from. The
+      caller clamps before the logarithm, which is where that is handled.
+      """
+      diag = (self_ang * self_rad).mean(dim=-1)                        # mean over the points
+      return (n_f * e_total - diag) / (n_f - 1.)
+
    def _SpectralRepulsion(self, u: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
       d = int(u.shape[-1])
       n_f, d_f = float(u.shape[-2]), float(d)
@@ -931,6 +1017,142 @@ class C_WristbandGaussianLoss:
       e_total = lam_0_t * (a_k * c_0k.square()).sum(dim=-1)
       e_total += lam_1_t * (a_k * c_1k.square()).sum(dim=(-2, -1))
 
+      if self.remove_self_pairs:
+         # The angular self term is the constant lam_0 + lam_1 * d, because the
+         # degree-1 feature is sqrt(d) * u_i and every u_i has length 1.
+         self_ang = lam_0_t + lam_1_t * d_f
+         self_rad = (a_k * cos_mat.square()).sum(dim=-1)               # (..., n)
+         e_total = self._RemoveSelfPairs(e_total, self_ang, self_rad, n_f)
+
+      norm_const = torch.clamp_min(lam_0_t * a_k[0], self.eps)
+      return torch.log(torch.clamp_min(e_total / norm_const, self.eps)) / self.beta
+
+   #/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+   # Poisson mode sampling: the angular factor from unbiased random features instead of a cut series.
+   #/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+   def _GetGenerator(self, device: torch.device):
+      """Return the repeatable generator for *device*, or None for the global stream."""
+      if self.feature_seed is None:
+         return None
+      gen = self._gen_cache.get(device)
+      if gen is None:
+         gen = torch.Generator(device=device)
+         gen.manual_seed(self.feature_seed)
+         self._gen_cache[device] = gen
+      return gen
+
+   def _PoissonFeatures(self, u: torch.Tensor) -> torch.Tensor:
+      """Build the Poisson random features. Returns shape (..., n, n_features).
+
+      For each feature j: draw m_j from Poisson(c) with c = 2*beta*alpha^2, draw
+      m_j sign vectors w, and set psi_j(u) = product of the m_j values (w . u).
+      A feature with m_j = 0 is the constant 1. Then
+
+         E[psi_j(u) psi_j(u')] = exp(c * (u . u' - 1)) = k_ang(u, u')
+
+      exactly, at every spherical-harmonic degree. Nothing is cut, so nothing is
+      permanently invisible.
+
+      Two properties the caller must keep:
+
+      * Draw again on every call. A draw that is held fixed is a kernel of rank
+        n_features, which has a blind set of its own. Redrawing turns that bias
+        into variance, and variance averages out across optimisation steps.
+      * Do not put an upper limit on m. A limit at M moves the blind degree from
+        the harmonic cut to M. It does not remove it. The cost of no limit is
+        nothing: the mean of m is c, near 4/3 at the default settings.
+
+      The draws are sorted with the largest m first, so the features still active
+      at level i are the first ``count[i]`` columns, and the counts only fall. A
+      feature that runs out of factors is complete: it is set aside once and never
+      copied again, and the loop carries only the shrinking active block. Rebuilding
+      the full width at every level instead costs far more than the projections do.
+      Measured at n=16384, d=128, D=384: the projections take 3.7 ms and rebuilding
+      the full width six times takes 20.1 ms.
+
+      Nothing has to undo the sort, because every caller sums over the feature index.
+
+      With flip_pool = 0 each level costs one matrix product of (n, d) by (d, count).
+      With flip_pool = S the code projects the points onto the S pooled vectors one
+      time, and each level then only selects columns of that result. This is what
+      makes the cost O(n*S*d + n*D*c) instead of O(n*d*D*c). It is cheaper, but the
+      accuracy then follows S and not D. See the class docstring.
+      """
+      d = int(u.shape[-1])
+      device, dtype = u.device, u.dtype
+      n_feat = self.n_features
+      generator = self._GetGenerator(device)
+
+      rate = torch.full((n_feat,), 2. * self.beta_alpha2, device=device, dtype=dtype)
+      m = torch.poisson(rate, generator=generator).sort(descending=True).values
+
+      m_max = int(m[0])   # copies one value to the host; free on CPU, one sync per call on GPU
+      if m_max == 0:
+         return u.new_ones(u.shape[:-1] + (n_feat,))
+      levels = torch.arange(m_max, device=device, dtype=dtype)
+      count = (m[None, :] > levels[:, None]).sum(dim=-1).tolist()      # one host copy, not m_max
+
+      s = self.flip_pool
+      proj_pool = perm = None
+      if s > 0:
+         pool = torch.randint(0, 2, (s, d), device=device, dtype=dtype,
+                              generator=generator) * 2. - 1.
+         proj_pool = u @ pool.transpose(-1, -2)                        # (..., n, s), computed once
+         # A separate permutation per feature keeps the m_j vectors inside one feature
+         # different from each other, which the unbiased result needs.
+         perm = torch.argsort(torch.rand(n_feat, s, device=device, dtype=dtype,
+                                         generator=generator), dim=-1)
+
+      def step_of(level: int, cnt: int) -> torch.Tensor:
+         if proj_pool is not None and level < s:
+            return proj_pool.index_select(-1, perm[:cnt, level])       # a column selection
+         w = torch.randint(0, 2, (cnt, d), device=device, dtype=dtype,
+                           generator=generator) * 2. - 1.
+         return u @ w.transpose(-1, -2)
+
+      done = []
+      active = step_of(0, count[0])                                    # features with m >= 1
+      for level in range(1, m_max):
+         cnt = count[level]
+         if cnt < active.shape[-1]:
+            done.append(active[..., cnt:])                             # these have m == level
+         active = active[..., :cnt] * step_of(level, cnt)
+      done.append(active)                                              # these have m == m_max
+      if count[0] < n_feat:
+         done.append(u.new_ones(u.shape[:-1] + (n_feat - count[0],)))  # these have m == 0
+      return torch.cat(done, dim=-1)
+
+   def _PoissonRepulsion(self, u: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+      """Repulsion from Poisson angular features times the radial Neumann cosines.
+
+      The radial half does not change: the same cosines with the same weights a_k,
+      which hold 99.999% of the radial mass. Only the angular half changes.
+
+      Because the joint kernel is a product of features, the double sum over pairs
+      becomes a sum of squared batch means, exactly as in the harmonic path. No
+      N by N matrix is built.
+      """
+      d = int(u.shape[-1])
+      n_f = float(u.shape[-2])
+      coeffs = self._GetSpectralCoefficients(d, u.device, u.dtype)
+
+      a_k = coeffs.a_k.to(device=t.device, dtype=t.dtype)
+      k_range = torch.arange(int(a_k.shape[0]), device=t.device, dtype=t.dtype)
+      cos_mat = torch.cos(torch.pi * t[..., :, None] * k_range)        # (..., n, k)
+      psi = self._PoissonFeatures(u)                                   # (..., n, j)
+
+      c_jk = torch.einsum('...nj,...nk->...jk', psi, cos_mat) / n_f    # (..., j, k)
+      e_total = (a_k * c_jk.square()).sum(dim=(-2, -1)) / float(self.n_features)
+
+      if self.remove_self_pairs:
+         self_ang = psi.square().mean(dim=-1)                          # (..., n)
+         self_rad = (a_k * cos_mat.square()).sum(dim=-1)               # (..., n)
+         e_total = self._RemoveSelfPairs(e_total, self_ang, self_rad, n_f)
+
+      # lam_0 is the mean of the angular kernel over the sphere, so lam_0 * a_k[0] is
+      # the energy at the uniform target. It normalises both feature paths.
+      lam_0_t = torch.as_tensor(coeffs.lam_0, device=t.device, dtype=t.dtype)
       norm_const = torch.clamp_min(lam_0_t * a_k[0], self.eps)
       return torch.log(torch.clamp_min(e_total / norm_const, self.eps)) / self.beta
 
@@ -1005,8 +1227,11 @@ class C_WristbandGaussianLoss:
       if self.lambda_rad != 0.:
          rad_loss = self._RadialLoss(t, gaussian_input=False)
 
-      if self.spectral:
+      if self.repulsion == "spectral":
          rep_loss = self._SpectralRepulsion(u, t)
+         ang_loss = xw.new_zeros(batch_shape)
+      elif self.repulsion == "poisson":
+         rep_loss = self._PoissonRepulsion(u, t)
          ang_loss = xw.new_zeros(batch_shape)
       else:
          e_ang = self._AngularExponent(u)
