@@ -209,10 +209,13 @@ This `(u, t)` space is the “wristband”: **sphere × interval**.
 **(A) Joint repulsion in wristband space (main term)**
 A soft repulsive kernel spreads points out in `(u, t)`—think Wang & Isola uniformity, but extended to the full Gaussian geometry.
 
-Two computation paths are available:
+Three computation paths are available, chosen with `repulsion=`:
 
-- **Pairwise (default):** O(N²) reflected kernel, built from standard GPU ops (`einsum`, `exp`, `log`, `softmax`‑style patterns). Uses a 3‑image reflection trick on the bounded radial coordinate (details below).
-- **Spectral Neumann (`spectral=True`):** O(N·d·K) approximation that avoids the N² pairwise matrix entirely. It expands the reflected kernel in a spectral basis (Neumann eigenfunctions on [0,1] × spherical harmonics on S^{d−1}) and computes the loss from a handful of cheap summary statistics. See the “Spectral Neumann approximation” section below.
+- **Pairwise (`repulsion="pairwise"`, the default):** O(N²) reflected kernel, built from standard GPU ops (`einsum`, `exp`, `log`, `softmax`‑style patterns). Uses a 3‑image reflection trick on the bounded radial coordinate (details below).
+- **Spectral Neumann (`repulsion="spectral"`):** O(N·d·K) approximation that avoids the N² pairwise matrix entirely. It expands the reflected kernel in a spectral basis (Neumann eigenfunctions on [0,1] × spherical harmonics on S^{d−1}) and computes the loss from a handful of cheap summary statistics. See the “Spectral Neumann approximation” section below.
+- **Random Fourier features (`repulsion="fourier"`):** O(N·D·d), same radial cosines but the angular factor sampled instead of truncated. See the “Random Fourier feature approximation” section below.
+
+The two feature paths differ in the *kind* of error, not only its size. The harmonic cut is a **bias**: distinct arrangements of the directions collapse to one value and one gradient, and more steps do not separate them. Sampled features are **unbiased** at every degree, so the error is variance, which falls as 1/D and averages out across steps.
 
 **(B) Radial uniformity (cheap, strong global signal)**
 Because `t` should be uniform, we can enforce it directly with a 1D Wasserstein²‑on‑quantiles term:
@@ -273,7 +276,7 @@ That’s what the reflection is really doing: **boundary bias correction**, not 
 
 ## Spectral Neumann approximation (new: O(N·d·K) path)
 
-The pairwise 3-image kernel is exact but O(N²) in batch size, which becomes a bottleneck for very large batches. The spectral path (`spectral=True`) avoids materialising the N×N kernel matrix altogether.
+The pairwise 3-image kernel is exact but O(N²) in batch size, which becomes a bottleneck for very large batches. The spectral path (`repulsion="spectral"`) avoids materialising the N×N kernel matrix altogether.
 
 ### Core idea
 
@@ -302,13 +305,13 @@ The spectral path is a drop-in replacement for the pairwise kernel under a few c
 - `lambda_ang=0` (no separate angular-uniformity penalty; the spectral kernel already enforces it)
 - Embedding dimension `d ≥ 3`
 
-Under these settings, `spectral=True` gives the same loss surface (up to truncating the spherical-harmonic series at degree l <= 1 and the radial series at `k_modes` modes) at significantly lower cost when N is large.
+Under these settings, `repulsion="spectral"` gives the same loss surface (up to truncating the spherical-harmonic series at degree l <= 1 and the radial series at `k_modes` modes) at significantly lower cost when N is large.
 
 ### Usage
 
 ```python
 loss_fn = C_WristbandGaussianLoss(
-    spectral=True,
+    repulsion="spectral",
     reduction="global",
     k_modes=6,               # number of radial Neumann modes (default 6)
     calibration_shape=(4096, 32),
@@ -316,6 +319,50 @@ loss_fn = C_WristbandGaussianLoss(
 ```
 
 The angular eigenvalues and radial coefficients are computed once at construction time (using log-domain Bessel functions to avoid overflow/underflow at high d) and cached. Only the cheap batch statistics are recomputed on every forward call.
+
+### What the truncation costs
+
+The cut at degree `l <= 1` is not a small numerical error; it is a blind set. The `l <= 1` energy of *any* distribution on the sphere is fixed by two numbers: a constant, and the length of the mean direction. So every arrangement with a mean direction of zero receives the same value and the same gradient — uniform on the sphere, uniform on a great circle, a two-lobed belt, four clusters at the corners of a square, a single antipodal pair. The exact kernel separates all five. This is the case the Fourier path exists to cover; `tests/TestFourierWristband.py::TestFourierSeesWhatSpectralCannot` measures it.
+
+---
+
+## Random Fourier feature approximation (O(N·D·d) path)
+
+The angular kernel is a Gaussian in the chord,
+
+```
+k_ang(u, u') = exp(c * (<u, u'> - 1)) = exp(-(c/2) * ||u - u'||^2),    c = 2 * beta * alpha^2
+```
+
+Bochner's theorem writes any such kernel as an average of `cos(<w, u - u'>)` over a random frequency `w`, and for a Gaussian kernel that frequency is itself Gaussian, `w ~ N(0, c I)`. Averaging `D` draws gives an estimate that is unbiased at **every** spherical-harmonic degree, so nothing is permanently invisible. The product structure of the joint kernel then turns the double sum over pairs into a sum of squared batch means, exactly as in the spectral path, so no N×N matrix is built.
+
+Two variants, through `fourier_variant`:
+
+- **`"paired"` (default):** two columns per frequency, `sqrt(2) cos(<w, u>)` and `sqrt(2) sin(<w, u>)`. Their two products add to `2 cos(<w, u - u'>)` by the angle-difference identity, with nothing left over.
+- **`"phase"`:** one column per frequency, `sqrt(2) cos(<w, u> + b)` with `b ~ Uniform[0, 2π)`. The product carries an extra `cos(<w, u + u'> + 2b)` term that the uniform phase averages to zero — correct on average, but noise on any one draw.
+
+The pair therefore removes the phase term instead of averaging it away. It is markedly quieter at equal `n_features`, and it costs half as many projections because one projection produces two columns. The margin grows with the embedding dimension.
+
+**The draw must be refreshed at every step.** A frozen set of frequencies is a kernel of rank `n_features`, with a blind set of its own — the very failure the path exists to avoid. Redrawing turns that bias into variance, and variance averages out over training steps. `feature_seed` exists only to make a test repeatable; leave it at `None` in training.
+
+### Usage
+
+```python
+loss_fn = C_WristbandGaussianLoss(
+    repulsion="fourier",
+    reduction="global",
+    n_features=384,          # D; the spread of the estimate falls as 1/sqrt(D)
+    fourier_variant="paired",
+    k_modes=6,
+    calibration_shape=(4096, 32),
+)
+```
+
+### Sizing `D`
+
+The spread of the estimate obeys `Var = rho / D` in relative terms, so a wanted relative accuracy `eps` needs `D = rho / eps^2`. Measure `rho` at the working `(c, d)` rather than assuming it: `tests/TestFourierWristband.py::TestFourierVarianceAndD` reports it, beside the two worst-case counts that the Lean development proves. Those proved counts are always valid and are far larger than the measurement needs — they use Chebyshev, so confidence costs `1/delta` rather than `log(1/delta)`. Size a run from the measurement; quote the proved rule when a guarantee is wanted.
+
+One consequence worth knowing: the energy estimate is unbiased, but `log` is concave, so `(1/beta) log(estimate)` is not. The offset is about `-eps^2/2`, and it errs toward tolerating a collapsed batch. At the usual settings it is small, but it is a reason to prefer descending the energy itself when the choice is available.
 
 ---
 
