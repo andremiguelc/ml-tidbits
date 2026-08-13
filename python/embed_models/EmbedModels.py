@@ -634,8 +634,22 @@ class C_WristbandGaussianLoss:
 
    The loss maps each sample to a *wristband* representation ``(u, t)`` where
    ``u`` is the unit direction and ``t = gammainc(d/2, ||x||^2/2)`` is the
-   CDF-transformed radius (uniform under the null). Repulsion can be computed either 
-   with the explicit pairwise 3-image reflected kernel, or approximately with a spectral Neumann expansion.
+   CDF-transformed radius (uniform under the null). Three paths compute the
+   repulsion term. They aim at the same quantity at different cost and with
+   different error:
+
+   ``"pairwise"``
+      The explicit 3-image reflected kernel. Exact, and O(N^2 d).
+   ``"spectral"``
+      The Neumann expansion, cut at spherical-harmonic degree ``ell <= 1``.
+      O(N d K). The cut discards angular mass, which gives a **bias**: some
+      different arrangements of the points get the same value and the same
+      gradient, and more training steps do not remove the difference.
+   ``"fourier"``
+      Random Fourier features. The same radial cosines, but the angular factor
+      comes from unbiased random features instead of a cut series. O(N D d).
+      Every harmonic degree contributes, so the error is **variance** and not
+      bias. More features, or more steps, make it smaller.
 
    If ``calibration_shape`` is provided, each per-item component is calibrated
    by Monte-Carlo sampling from the null distribution. The returned scalars are
@@ -652,12 +666,34 @@ class C_WristbandGaussianLoss:
        Metric on the unit sphere for the angular component.
    reduction : ``"per_point"`` | ``"global"``
        Whether repulsion is averaged per-row (per-point) or globally.
-   spectral : bool
-       If ``True``, use the O(N d K) spectral Neumann approximation for the
-       repulsion term. This currently supports only ``angular="chordal"``,
-       ``reduction="global"``, ``lambda_ang=0`` and ``d >= 3``.
+   repulsion : ``"pairwise"`` | ``"spectral"`` | ``"fourier"``
+       Which path computes the repulsion term. The two feature paths
+       (``"spectral"`` and ``"fourier"``) currently support only
+       ``angular="chordal"``, ``reduction="global"``, ``lambda_ang=0`` and
+       ``d >= 3``.
    k_modes : int
-       Number of radial Neumann modes used when ``spectral=True``.
+       Number of radial Neumann modes. Used by both feature paths.
+   n_features : int
+       Number of feature columns to average, written ``D`` below. Used by
+       ``repulsion="fourier"``. The spread of the estimate falls as
+       ``1/sqrt(D)``.
+   fourier_variant : ``"paired"`` | ``"phase"``
+       Which feature to draw. ``"phase"`` is one column per frequency,
+       ``sqrt(2) cos(<w, u> + b)`` with a uniform phase ``b``. ``"paired"`` is
+       two columns per frequency, a cosine and a sine at the same frequency and
+       no phase. The pair removes the phase instead of averaging it away, so it
+       is much quieter at the same ``D`` and needs half as many projections.
+       ``"paired"`` needs an even ``n_features``.
+   feature_seed : int | None
+       Seed for the feature draws. Use it only to repeat a test. In training,
+       leave it at ``None``: the draw must change on every step, because a fixed
+       draw is a finite-rank kernel and has a blind set of its own.
+   remove_self_pairs : bool
+       Applies to both feature paths. The pairwise path removes the ``N`` terms
+       that compare a point with itself. The feature paths keep them, which
+       makes the two disagree by an offset of order ``1/N``. Set this to
+       ``True`` to remove the same terms and make the paths comparable. The
+       default ``False`` keeps the historical values.
    lambda_rad, lambda_ang, lambda_mom : float
        Weights for the radial-uniformity, angular-uniformity, and moment
        penalty components.
@@ -679,7 +715,11 @@ class C_WristbandGaussianLoss:
    >>> lc = loss_fn(z)
    >>> lc.total.backward()
    >>> loss_fn_spec = C_WristbandGaussianLoss(
-   ...    spectral=True, reduction="global", calibration_shape=(256, 8)
+   ...    repulsion="spectral", reduction="global", calibration_shape=(256, 8)
+   ... )
+   >>> loss_fn_four = C_WristbandGaussianLoss(
+   ...    repulsion="fourier", reduction="global", n_features=384,
+   ...    calibration_shape=(256, 8)
    ... )
    """
 
@@ -688,8 +728,12 @@ class C_WristbandGaussianLoss:
       alpha: float | None = None,
       angular: str = "chordal",     # "chordal" or "geodesic"
       reduction: str = "per_point", # "per_point" or "global"
-      spectral: bool = False,
+      repulsion: str = "pairwise",  # "pairwise", "spectral" or "fourier"
       k_modes: int = 6,
+      n_features: int = 384,
+      fourier_variant: str = "paired", # "paired" or "phase"
+      feature_seed: int | None = None,
+      remove_self_pairs: bool = False,
       lambda_rad: float = 0.1,
       lambda_ang: float = 0.,
       moment: str = "w2",           # "mu_only" | "kl_diag" | "kl_full" | "jeff_diag" | "jeff_full" | "w2"
@@ -698,7 +742,13 @@ class C_WristbandGaussianLoss:
       calibration_reps: int = 1024,
       calibration_device: str | torch.device = "cpu",
       calibration_dtype: torch.dtype = torch.float32,
+      **unknown,
    ):
+      if "spectral" in unknown:
+         raise TypeError("'spectral' was replaced. Use repulsion='spectral' for the harmonic "
+                         "path, or repulsion='fourier' for the sampled one.")
+      if unknown:
+         raise TypeError(f"Unexpected keyword arguments: {sorted(unknown)}")
       if beta <= 0:
          raise ValueError("beta must be > 0")
       if angular not in ("chordal", "geodesic"):
@@ -709,18 +759,32 @@ class C_WristbandGaussianLoss:
          raise ValueError("moment must be 'mu_only', 'kl_diag', 'kl_full', 'jeff_diag', 'jeff_full' or 'w2'")
       if int(k_modes) < 1:
          raise ValueError("k_modes must be >= 1")
-      if spectral and angular != "chordal":
-         raise ValueError("spectral=True currently supports only angular='chordal'")
-      if spectral and reduction != "global":
-         raise ValueError("spectral=True currently supports only reduction='global'")
-      if spectral and lambda_ang != 0.:
-         raise ValueError("spectral=True currently supports only lambda_ang=0")
+      if repulsion not in ("pairwise", "spectral", "fourier"):
+         raise ValueError("repulsion must be 'pairwise', 'spectral' or 'fourier'")
+      if fourier_variant not in ("paired", "phase"):
+         raise ValueError("fourier_variant must be 'paired' or 'phase'")
+
+      feature_path = repulsion in ("spectral", "fourier")
+      if feature_path and angular != "chordal":
+         raise ValueError(f"repulsion='{repulsion}' currently supports only angular='chordal'")
+      if feature_path and reduction != "global":
+         raise ValueError(f"repulsion='{repulsion}' currently supports only reduction='global'")
+      if feature_path and lambda_ang != 0.:
+         raise ValueError(f"repulsion='{repulsion}' currently supports only lambda_ang=0")
+      if repulsion == "fourier" and int(n_features) < 1:
+         raise ValueError("n_features must be >= 1")
+      if repulsion == "fourier" and fourier_variant == "paired" and int(n_features) % 2 != 0:
+         raise ValueError("fourier_variant='paired' needs an even n_features: two columns per frequency")
 
       self.beta = float(beta)
       self.angular = angular
       self.reduction = reduction
-      self.spectral = bool(spectral)
+      self.repulsion = repulsion
       self.k_modes = int(k_modes)
+      self.n_features = int(n_features)
+      self.fourier_variant = fourier_variant
+      self.feature_seed = None if feature_seed is None else int(feature_seed)
+      self.remove_self_pairs = bool(remove_self_pairs)
 
       if alpha is None:
          if angular == "chordal":
@@ -739,6 +803,7 @@ class C_WristbandGaussianLoss:
       self._spectral_cache = {}
       self._spectral_cache_signature = None
       self._q_cache = {}
+      self._gen_cache = {}
       self._calibration_shape = tuple(int(v) for v in calibration_shape[-2:]) if calibration_shape is not None else None
 
       # Calibration statistics (identity transform when not calibrated)
@@ -753,7 +818,7 @@ class C_WristbandGaussianLoss:
 
    def _GetSpectralCoefficients(self, d: int, device: torch.device, dtype: torch.dtype):
       if d < 3:
-         raise ValueError("spectral=True requires d >= 3")
+         raise ValueError("the spectral and fourier paths require d >= 3")
       signature = (self.beta, self.alpha, self.k_modes)
       if self._spectral_cache_signature != signature:
          self._spectral_cache.clear()
@@ -914,6 +979,30 @@ class C_WristbandGaussianLoss:
       mean_k = total / (3. * n_f * n_f - n_f)
       return torch.log(mean_k + self.eps) / self.beta
 
+   def _RemoveSelfPairs(self, e_total: torch.Tensor, self_ang: torch.Tensor, self_rad: torch.Tensor,
+                        n_f: float) -> torch.Tensor:
+      """Drop the N terms that compare a point with itself.
+
+      Both feature paths build ``e_total`` as an average over all N^2 ordered
+      pairs, which includes the N pairs (i, i). The pairwise path removes those
+      terms, so the two disagree by an offset of order 1/N. This restores the
+      agreement:
+
+         e_without_self = (N * e_total - mean_i K(i,i)) / (N - 1)
+
+      ``self_ang`` and ``self_rad`` are the two factors of K(i, i). Pass the value
+      the current draw gives, not the value it gives on average: for the random-phase
+      feature the angular self term equals 1 only as an average, so subtracting the
+      constant 1 would leave a remainder. The paired feature gives exactly 1 at every
+      draw, because a cosine and a sine at one frequency square to a constant.
+
+      The result can fall below zero when the batch is small and the draw is noisy,
+      because the term taken away is not bounded by the term it is taken from. The
+      caller clamps before the logarithm, which is where that is handled.
+      """
+      diag = (self_ang * self_rad).mean(dim=-1)                        # mean over the points
+      return (n_f * e_total - diag) / (n_f - 1.)
+
    def _SpectralRepulsion(self, u: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
       d = int(u.shape[-1])
       n_f, d_f = float(u.shape[-2]), float(d)
@@ -931,6 +1020,119 @@ class C_WristbandGaussianLoss:
       e_total = lam_0_t * (a_k * c_0k.square()).sum(dim=-1)
       e_total += lam_1_t * (a_k * c_1k.square()).sum(dim=(-2, -1))
 
+      if self.remove_self_pairs:
+         # The angular self term is the constant lam_0 + lam_1 * d, because the
+         # degree-1 feature is sqrt(d) * u_i and every u_i has length 1.
+         self_ang = lam_0_t + lam_1_t * d_f
+         self_rad = (a_k * cos_mat.square()).sum(dim=-1)               # (..., n)
+         e_total = self._RemoveSelfPairs(e_total, self_ang, self_rad, n_f)
+
+      norm_const = torch.clamp_min(lam_0_t * a_k[0], self.eps)
+      return torch.log(torch.clamp_min(e_total / norm_const, self.eps)) / self.beta
+
+   #/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+   # Random Fourier features: the angular factor from unbiased random features instead of a cut series.
+   #/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+   def _GetGenerator(self, device: torch.device):
+      """Return the repeatable generator for *device*, or None for the global stream."""
+      if self.feature_seed is None:
+         return None
+      gen = self._gen_cache.get(device)
+      if gen is None:
+         gen = torch.Generator(device=device)
+         gen.manual_seed(self.feature_seed)
+         self._gen_cache[device] = gen
+      return gen
+
+   def _FourierFeatures(self, u: torch.Tensor) -> torch.Tensor:
+      """Build the random Fourier features. Returns shape (..., n, n_features).
+
+      The angular kernel is a Gaussian in the chord,
+      ``k_ang(u, u') = exp(c * (u . u' - 1)) = exp(-(c/2) ||u - u'||^2)`` with
+      ``c = 2*beta*alpha^2``. Bochner's theorem writes any such kernel as the mean of
+      ``cos(<w, u - u'>)`` over a frequency ``w``, and for a Gaussian kernel that
+      frequency is itself Gaussian, ``w ~ N(0, c I)``. Two features realise the mean.
+
+      ``"phase"``: one column per frequency,
+
+         psi(u) = sqrt(2) * cos(<w, u> + b),   b ~ Uniform[0, 2 pi)
+
+      The product of two columns is ``cos(<w, u - u'>) + cos(<w, u + u'> + 2b)``, and
+      the uniform phase averages the second term to zero. It costs one projection per
+      column, and it carries the phase term as noise.
+
+      ``"paired"``: two columns per frequency, a cosine and a sine at the same
+      frequency and no phase,
+
+         psi_cos(u) = sqrt(2) cos(<w, u>),   psi_sin(u) = sqrt(2) sin(<w, u>)
+
+      Their two products add to ``2 cos(<w, u - u'>)`` by the angle-difference identity,
+      with nothing left to average away. Over ``D = 2F`` columns the same ``1/D`` mean
+      as the phase variant gives the right answer, so both variants share one estimator.
+      The pair costs one projection for two columns, so it is half the projection work
+      at equal ``D``, and it removes the phase term instead of averaging it.
+
+      Two properties the caller must keep:
+
+      * Draw again on every call. A draw that is held fixed is a kernel of rank
+        n_features, which has a blind set of its own. Redrawing turns that bias into
+        variance, and variance averages out across optimisation steps.
+      * Keep the frequency scale at ``sqrt(c)``. The Lean development states the law as
+        a Gaussian of *variance* ``c`` per coordinate, so the standard deviation is
+        ``sqrt(c)``, not ``c``.
+
+      References. Rahimi, A.; Recht, B. (2007), "Random Features for Large-Scale Kernel
+      Machines", NIPS 2007, 1177-1184, resting on Bochner, S. (1933).
+      """
+      d = int(u.shape[-1])
+      device, dtype = u.device, u.dtype
+      n_feat = self.n_features
+      generator = self._GetGenerator(device)
+      scale = math.sqrt(2. * self.beta_alpha2)                         # sqrt(c), c = 2 beta alpha^2
+      root_two = math.sqrt(2.)
+
+      if self.fourier_variant == "phase":
+         omega = torch.randn(n_feat, d, device=device, dtype=dtype, generator=generator) * scale
+         phase = torch.rand(n_feat, device=device, dtype=dtype, generator=generator) * (2. * math.pi)
+         return root_two * torch.cos(u @ omega.transpose(-1, -2) + phase)
+
+      n_freq = n_feat // 2
+      omega = torch.randn(n_freq, d, device=device, dtype=dtype, generator=generator) * scale
+      proj = u @ omega.transpose(-1, -2)                               # (..., n, n_freq)
+      return root_two * torch.cat((torch.cos(proj), torch.sin(proj)), dim=-1)
+
+   def _FourierRepulsion(self, u: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+      """Repulsion from random Fourier angular features times the radial Neumann cosines.
+
+      The radial half does not change: the same cosines with the same weights a_k,
+      which hold 99.999% of the radial mass. Only the angular half changes.
+
+      Because the joint kernel is a product of features, the double sum over pairs
+      becomes a sum of squared batch means, exactly as in the harmonic path. No
+      N by N matrix is built. This is the identity the Lean development proves as
+      ``fourierRealizedAngularEnergy_featureForm``.
+      """
+      d = int(u.shape[-1])
+      n_f = float(u.shape[-2])
+      coeffs = self._GetSpectralCoefficients(d, u.device, u.dtype)
+
+      a_k = coeffs.a_k.to(device=t.device, dtype=t.dtype)
+      k_range = torch.arange(int(a_k.shape[0]), device=t.device, dtype=t.dtype)
+      cos_mat = torch.cos(torch.pi * t[..., :, None] * k_range)        # (..., n, k)
+      psi = self._FourierFeatures(u)                                   # (..., n, j)
+
+      c_jk = torch.einsum('...nj,...nk->...jk', psi, cos_mat) / n_f    # (..., j, k)
+      e_total = (a_k * c_jk.square()).sum(dim=(-2, -1)) / float(self.n_features)
+
+      if self.remove_self_pairs:
+         self_ang = psi.square().mean(dim=-1)                          # (..., n)
+         self_rad = (a_k * cos_mat.square()).sum(dim=-1)               # (..., n)
+         e_total = self._RemoveSelfPairs(e_total, self_ang, self_rad, n_f)
+
+      # lam_0 is the mean of the angular kernel over the sphere, so lam_0 * a_k[0] is
+      # the energy at the uniform target. It normalises both feature paths.
+      lam_0_t = torch.as_tensor(coeffs.lam_0, device=t.device, dtype=t.dtype)
       norm_const = torch.clamp_min(lam_0_t * a_k[0], self.eps)
       return torch.log(torch.clamp_min(e_total / norm_const, self.eps)) / self.beta
 
@@ -1005,8 +1207,11 @@ class C_WristbandGaussianLoss:
       if self.lambda_rad != 0.:
          rad_loss = self._RadialLoss(t, gaussian_input=False)
 
-      if self.spectral:
+      if self.repulsion == "spectral":
          rep_loss = self._SpectralRepulsion(u, t)
+         ang_loss = xw.new_zeros(batch_shape)
+      elif self.repulsion == "fourier":
+         rep_loss = self._FourierRepulsion(u, t)
          ang_loss = xw.new_zeros(batch_shape)
       else:
          e_ang = self._AngularExponent(u)
