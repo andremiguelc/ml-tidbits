@@ -728,9 +728,10 @@ class C_WristbandGaussianLoss:
       alpha: float | None = None,
       angular: str = "chordal",     # "chordal" or "geodesic"
       reduction: str = "per_point", # "per_point" or "global"
-      repulsion: str = "pairwise",  # "pairwise", "spectral" or "fourier"
+      repulsion: str = "pairwise",  # "pairwise", "spectral", "fourier" or "pairs"
       k_modes: int = 6,
       n_features: int = 384,
+      n_pairs: int = 4096,
       fourier_variant: str = "paired", # "paired" or "phase"
       feature_seed: int | None = None,
       remove_self_pairs: bool = False,
@@ -759,10 +760,17 @@ class C_WristbandGaussianLoss:
          raise ValueError("moment must be 'mu_only', 'kl_diag', 'kl_full', 'jeff_diag', 'jeff_full' or 'w2'")
       if int(k_modes) < 1:
          raise ValueError("k_modes must be >= 1")
-      if repulsion not in ("pairwise", "spectral", "fourier"):
-         raise ValueError("repulsion must be 'pairwise', 'spectral' or 'fourier'")
+      if repulsion not in ("pairwise", "spectral", "fourier", "pairs"):
+         raise ValueError("repulsion must be 'pairwise', 'spectral', 'fourier' or 'pairs'")
       if fourier_variant not in ("paired", "phase"):
          raise ValueError("fourier_variant must be 'paired' or 'phase'")
+      if repulsion == "pairs":
+         if int(n_pairs) < 1:
+            raise ValueError("n_pairs must be >= 1")
+         if reduction != "global":
+            raise ValueError("repulsion='pairs' currently supports only reduction='global'")
+         if lambda_ang != 0.:
+            raise ValueError("repulsion='pairs' currently supports only lambda_ang=0")
 
       feature_path = repulsion in ("spectral", "fourier")
       if feature_path and angular != "chordal":
@@ -782,6 +790,7 @@ class C_WristbandGaussianLoss:
       self.repulsion = repulsion
       self.k_modes = int(k_modes)
       self.n_features = int(n_features)
+      self.n_pairs = int(n_pairs)
       self.fourier_variant = fourier_variant
       self.feature_seed = None if feature_seed is None else int(feature_seed)
       self.remove_self_pairs = bool(remove_self_pairs)
@@ -977,6 +986,48 @@ class C_WristbandGaussianLoss:
       total += torch.exp(torch.addcmul(e_ang, diff2, diff2, value=-self.beta)).sum(dim=(-2, -1))
       total -= n_f # remove n real-self terms (=1)
       mean_k = total / (3. * n_f * n_f - n_f)
+      return torch.log(mean_k + self.eps) / self.beta
+
+   def _PairsRepulsion(self, u: torch.Tensor, t: torch.Tensor, n_f: float) -> torch.Tensor:
+      """The pairwise repulsion, from a sample of pairs instead of all of them.
+
+      The estimated quantity is the one ``_PairwiseRepulsion`` computes exactly in its
+      ``global`` branch, so the two differ only in how the pairs are obtained:
+
+         mean_k = (sum over all N^2 ordered pairs of K3 - N) / (3 N^2 - N)
+
+      with ``K3`` the three-image kernel. Writing the sum as ``N^2`` times the mean of ``K3``
+      over a uniformly drawn ordered pair leaves a quantity a sample estimates without bias.
+      The pairs are drawn with replacement over all ``N^2`` ordered pairs, the diagonal
+      included, because that is the average the identity above needs.
+
+      Cost is ``O(M d)`` and no N-by-N tensor is built. Unlike the feature paths, a point that
+      is not drawn takes no gradient on this step.
+      """
+      n = int(u.shape[-2])
+      m = self.n_pairs
+      generator = self._GetGenerator(u.device)
+      idx_i = torch.randint(n, (m,), device=u.device, generator=generator)
+      idx_j = torch.randint(n, (m,), device=u.device, generator=generator)
+
+      u_i, u_j = u[..., idx_i, :], u[..., idx_j, :]
+      t_i, t_j = t[..., idx_i], t[..., idx_j]
+
+      g = (u_i * u_j).sum(dim=-1).clamp(-1., 1.)
+      if self.angular == "chordal":
+         e_ang = (2. * self.beta_alpha2) * (g - 1.)
+      else:
+         theta = torch.acos(g.clamp(-1. + self.clamp_cos, 1. - self.clamp_cos))
+         e_ang = -self.beta_alpha2 * theta.square()
+
+      diff0 = t_i - t_j
+      diff1 = t_i + t_j
+      diff2 = diff1 - 2.
+      k3 = (torch.exp(torch.addcmul(e_ang, diff0, diff0, value=-self.beta))
+            + torch.exp(torch.addcmul(e_ang, diff1, diff1, value=-self.beta))
+            + torch.exp(torch.addcmul(e_ang, diff2, diff2, value=-self.beta)))
+
+      mean_k = (n_f * n_f * k3.mean(dim=-1) - n_f) / (3. * n_f * n_f - n_f)
       return torch.log(mean_k + self.eps) / self.beta
 
    def _RemoveSelfPairs(self, e_total: torch.Tensor, self_ang: torch.Tensor, self_rad: torch.Tensor,
@@ -1212,6 +1263,9 @@ class C_WristbandGaussianLoss:
          ang_loss = xw.new_zeros(batch_shape)
       elif self.repulsion == "fourier":
          rep_loss = self._FourierRepulsion(u, t)
+         ang_loss = xw.new_zeros(batch_shape)
+      elif self.repulsion == "pairs":
+         rep_loss = self._PairsRepulsion(u, t, n_f)
          ang_loss = xw.new_zeros(batch_shape)
       else:
          e_ang = self._AngularExponent(u)
