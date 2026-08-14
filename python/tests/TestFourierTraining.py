@@ -41,13 +41,20 @@ PATHS = ("pairwise", "spectral", "fourier paired", "fourier phase")
 
 def _MakeLoss(path: str, batch_size: int, embed_dim: int, *, n_features: int, k_modes: int,
               calibration_reps: int) -> C_WristbandGaussianLoss:
-   """One loss per path, with everything except the repulsion path held equal."""
+   """One loss per path, with everything except the repulsion path held equal.
+
+   A path name carries its own knob: ``fourier paired`` picks the variant, ``pairs 4096`` picks
+   the number of drawn pairs. Anything else names a repulsion with no knob.
+   """
    kw = dict(reduction="global", lambda_ang=0., k_modes=k_modes,
              calibration_shape=(batch_size, embed_dim), calibration_reps=calibration_reps)
    if path.startswith("fourier"):
       kw["n_features"] = n_features
       kw["fourier_variant"] = path.split()[1]
       return C_WristbandGaussianLoss(repulsion="fourier", **kw)
+   if path.startswith("pairs"):
+      kw["n_pairs"] = int(path.split()[1])
+      return C_WristbandGaussianLoss(repulsion="pairs", **kw)
    return C_WristbandGaussianLoss(repulsion=path, **kw)
 
 
